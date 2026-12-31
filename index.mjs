@@ -9,6 +9,57 @@
  */
 const WEB_URL = 'https://muse.ai/';
 const NEW_THREAD_URL = 'https://muse.ai/thread/new';
+const SETTINGS_URL = 'https://muse.ai/?settings_tab=general';
+
+async function readMuseUsage(settingsUrl) {
+  function readPanel(doc) {
+    for (const dialog of doc.querySelectorAll('[role="dialog"], dialog[open], [aria-modal="true"]')) {
+      if (!dialog.getClientRects().length || doc.defaultView.getComputedStyle(dialog).visibility === 'hidden') {
+        continue;
+      }
+      const lines = (dialog.innerText || '').normalize('NFKC').split(/\r?\n/).map(line => line.trim());
+      const start = lines.findIndex(line => /^(Usage|用量|使用量)$/i.test(line));
+      if (start < 0) continue;
+      const section = lines.slice(start + 1);
+      const end = section.findIndex(line => /^(Language|语言|語言|Additional tokens|Extra tokens|额外|額外)/i.test(line));
+      const usage = end < 0 ? section : section.slice(0, end);
+      const tier = usage.find(line => /^[\p{L}\d +_-]{1,34}(?: plan|方案|计划|計劃)$/iu.test(line));
+      const percent = usage.join(' ').match(/(?<![\d.-])(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used\b|已使用|已用)|已(?:使)?用\s*(\d{1,3}(?:\.\d+)?)\s*%/i);
+      const used = Number(percent?.[1] ?? percent?.[2]);
+      if (used >= 0 && used <= 100) return { tier, quotas: [{ label: '周额度百分比', total: 100, remaining: Number((100 - used).toFixed(6)) }] };
+      if (tier) return { tier, quotas: [] };
+    }
+    return null;
+  }
+
+  const visible = readPanel(document);
+  if (visible?.tier && visible.quotas.length) return visible;
+
+  // 在同源 iframe 中打开 Muse 自带的设置入口，沿用当前账号会话。
+  const frame = document.createElement('iframe');
+  frame.setAttribute('aria-hidden', 'true');
+  frame.tabIndex = -1;
+  frame.style.cssText = 'position:fixed;left:-2000px;top:0;width:1280px;height:800px;border:0;pointer-events:none';
+  frame.src = settingsUrl;
+  let background = null;
+  try {
+    document.body.append(frame);
+    const deadline = performance.now() + 2800;
+    while (performance.now() < deadline) {
+      if (frame.contentDocument?.URL === settingsUrl) {
+        background = readPanel(frame.contentDocument) || background;
+        if ((visible?.tier || background?.tier) && (visible?.quotas.length || background?.quotas.length)) break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  } finally {
+    frame.remove();
+  }
+
+  const tier = visible?.tier || background?.tier;
+  const quotas = visible?.quotas.length ? visible.quotas : background?.quotas || [];
+  return tier || quotas.length ? { tier, quotas } : null;
+}
 
 const MODELS = [
   { id: 'muse-spark', category: 'text' },
@@ -419,21 +470,9 @@ export default ({ webProvider }) =>
       return null;
     },
     async readAccountInfo(ctx, { profileId }) {
-      // 仅读取用户已打开的用量面板，不点击设置或切换页面。
-      function visibleUsage() {
-        const dialog = document.querySelector('[role="dialog"], dialog[open]');
-        const lines = dialog?.innerText?.normalize('NFKC').split(/\n/).map(line => line.trim()) || [];
-        const start = lines.findIndex(line => /^(Usage|用量|使用量)$/i.test(line));
-        if (start < 0) return;
-        const section = lines.slice(start + 1);
-        const end = section.findIndex(line => /^(Language|语言|語言|Additional tokens|Extra tokens|额外|額外)/i.test(line));
-        const usage = end < 0 ? section : section.slice(0, end);
-        const tier = usage.find(line => /^[a-zA-Z0-9 +_-]{1,24}(?: plan|方案|计划|計劃)$/i.test(line));
-        const percent = usage.join(' ').match(/(?<![\d.])(\d{1,3})\s*%\s*(?:used\b|已使用|已用)|已(?:使)?用\s*(\d{1,3})\s*%/i);
-        const used = Number(percent?.[1] ?? percent?.[2]);
-        return { tier, quotas: Number.isInteger(used) ? [{ label: '周额度百分比', total: 100, remaining: 100 - used }] : [] };
-      }
-      return ctx.webEval(profileId, WEB_URL, '(' + visibleUsage.toString() + ')()', { passive: true });
+      if (!profileId || !ctx.webEval) return null;
+      const script = '(' + readMuseUsage.toString() + ')(' + JSON.stringify(SETTINGS_URL) + ')';
+      return ctx.webEval(profileId, WEB_URL, script, { passive: true }).catch(() => null);
     },
     cookieDomains: ['muse.ai', '.muse.ai'],
     requiredCookies: ['hatch_sess'],
