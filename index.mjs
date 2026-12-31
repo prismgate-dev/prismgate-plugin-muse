@@ -1,3 +1,5 @@
+import { sessionProvider, checkResponse, failSession } from './session.mjs';
+
 /**
  * Muse 纯 Node + Electron 内置 Chromium 隔离页面原生插件（对照 czg86389-hub/muse2api 1:1 协议还原）。
  *
@@ -11,7 +13,31 @@ const WEB_URL = 'https://muse.ai/';
 const NEW_THREAD_URL = 'https://muse.ai/thread/new';
 const SETTINGS_URL = 'https://muse.ai/?settings_tab=general';
 
-async function readMuseUsage(settingsUrl) {
+// 只看路由和可见控件，不使用聊天正文判断账号状态。
+function museSession(doc = document) {
+  const path = new URL(doc.URL).pathname;
+  const visible = selector => [...doc.querySelectorAll(selector)].some(el =>
+    el.getClientRects().length && doc.defaultView.getComputedStyle(el).visibility !== 'hidden');
+  if (/\/(?:captcha|challenge|verify|verification|checkpoint)(?:\/|$)/i.test(path) ||
+      visible('iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha/api2/bframe"], [data-testid="captcha"], input[autocomplete="one-time-code"]')) {
+    return { markSessionFailure: 'verification' };
+  }
+  if (/\/(?:login|sign-?in)(?:\/|$)/i.test(path) ||
+      visible('form input[autocomplete="current-password"], [data-testid="login-button"], form[action*="/login"]')) {
+    return { markSessionFailure: 'expired' };
+  }
+  return { signedIn: visible('[data-testid="hatch-status-panel-sliding-surface"], [data-testid="account-email"], [data-testid="account-name"]') };
+}
+
+function checkedPage(value) {
+  if (value?.markSessionFailure === 'verification') failSession('verification', '请在 Muse 网页完成验证');
+  if (value?.markSessionFailure === 'expired') failSession('expired', 'Muse 登录已失效，请重新登录');
+  return value;
+}
+
+async function readMuseUsage(settingsUrl, session) {
+  const state = session();
+  if (state.markSessionFailure) return state;
   function readPanel(doc) {
     for (const dialog of doc.querySelectorAll('[role="dialog"], dialog[open], [aria-modal="true"]')) {
       if (!dialog.getClientRects().length || doc.defaultView.getComputedStyle(dialog).visibility === 'hidden') {
@@ -46,6 +72,10 @@ async function readMuseUsage(settingsUrl) {
     document.body.append(frame);
     const deadline = performance.now() + 2800;
     while (performance.now() < deadline) {
+      if (frame.contentDocument?.URL?.startsWith('https://muse.ai/')) {
+        const state = session(frame.contentDocument);
+        if (state.markSessionFailure) return state;
+      }
       if (frame.contentDocument?.URL === settingsUrl) {
         background = readPanel(frame.contentDocument) || background;
         if ((visible?.tier || background?.tier) && (visible?.quotas.length || background?.quotas.length)) break;
@@ -71,6 +101,7 @@ const MODELS = [
 
 function buildMusePollVideoScript() {
   return `(async () => {
+    const session = ${museSession.toString()};
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const isGenerating = () => Boolean(
       document.querySelector('[data-testid="hatch-composer-stop-button"]') ||
@@ -125,6 +156,8 @@ function buildMusePollVideoScript() {
       } catch { return src; }
     };
     await sleep(600);
+    const state = session();
+    if (state.markSessionFailure) return state;
     let videos = collectVideos();
     const generating = isGenerating();
     if (!videos.length && !generating) {
@@ -141,6 +174,7 @@ function buildMusePollVideoScript() {
 
 function buildMuseEvalScript(prompt, expectMedia, expectVideo = false, refDataUrls = []) {
   return `(async () => {
+    const session = ${museSession.toString()};
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const visible = (el) => Boolean(el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden');
     const scrollBottom = () => {
@@ -254,6 +288,8 @@ function buildMuseEvalScript(prompt, expectMedia, expectVideo = false, refDataUr
 
     let input = null;
     for (let i = 0; i < 30; i++) {
+      const state = session();
+      if (state.markSessionFailure) return state;
       input = findInput();
       if (input) break;
       await sleep(500);
@@ -383,6 +419,8 @@ function buildMuseEvalScript(prompt, expectMedia, expectVideo = false, refDataUr
 
     while (Date.now() < deadline) {
       await sleep(interval);
+      const state = session();
+      if (state.markSessionFailure) return state;
       scrollBottom();
       if (expectMediaFlag) {
         const curMedia = collectMedia();
@@ -443,7 +481,7 @@ function buildMuseEvalScript(prompt, expectMedia, expectVideo = false, refDataUr
 }
 
 export default ({ webProvider }) =>
-  webProvider({
+  sessionProvider(webProvider, {
     id: 'muse',
     webUrl: WEB_URL,
     pageIdentity: function pageIdentity(origin, mask, reveal) {
@@ -471,8 +509,8 @@ export default ({ webProvider }) =>
     },
     async readAccountInfo(ctx, { profileId }) {
       if (!profileId || !ctx.webEval) return null;
-      const script = '(' + readMuseUsage.toString() + ')(' + JSON.stringify(SETTINGS_URL) + ')';
-      return ctx.webEval(profileId, WEB_URL, script, { passive: true }).catch(() => null);
+      const script = '(' + readMuseUsage.toString() + ')(' + JSON.stringify(SETTINGS_URL) + ',' + museSession.toString() + ')';
+      return checkedPage(await ctx.webEval(profileId, WEB_URL, script, { passive: true }).catch(() => null));
     },
     cookieDomains: ['muse.ai', '.muse.ai'],
     requiredCookies: ['hatch_sess'],
@@ -484,15 +522,25 @@ export default ({ webProvider }) =>
     },
     async discoverModels(ctx, account) {
       if (!account?.profileId || !ctx.webFetch) return [];
-      const resp = await ctx.webFetch(account.profileId, WEB_URL, { redirect: 'error' }).catch(() => null);
-      if (!resp?.ok) return [];
-      return MODELS.map((m) => ({ ...m, source: 'capability' }));
+      const resp = await ctx.webFetch(account.profileId, WEB_URL, { redirect: 'manual' });
+      checkResponse(resp);
+      if (!resp.ok) throw Error('Muse 网页返回 HTTP ' + resp.status);
+      const html = resp.text?.() || '';
+      if (/<title[^>]*>\s*(?:Just a moment|Security check|Verify you are human|安全验证)/i.test(html)) {
+        failSession('verification', '请在 Muse 网页完成验证');
+      }
+      if (/<title[^>]*>\s*(?:Log in|Sign in|登录)(?:\s|<)|<form\b[^>]*action=["'][^"']*\/login/i.test(html)) {
+        failSession('expired', 'Muse 登录已失效，请重新登录');
+      }
+      const state = checkedPage(await ctx.webEval?.(account.profileId, WEB_URL,
+        '(' + museSession.toString() + ')()', { passive: true }).catch(() => null));
+      return MODELS.map((m) => ({ ...m, source: state?.signedIn ? 'live' : 'capability' }));
     },
     async execute(ctx, { kind, model, body, account, profileId, task, remote }) {
       const pid = profileId || account.profileId;
       if (!pid) throw Error('缺少 Muse 网页会话，请先点击「网页登录」');
       if (task && remote && /^https:\/\/muse\.ai\/thread\/[^/?#]+/i.test(String(remote))) {
-        const pollRes = await ctx.webEval(pid, String(remote), buildMusePollVideoScript());
+        const pollRes = checkedPage(await ctx.webEval(pid, String(remote), buildMusePollVideoScript()));
         const videos = Array.isArray(pollRes?.videos) ? pollRes.videos : [];
         if (videos.length) {
           return {
@@ -526,9 +574,9 @@ export default ({ webProvider }) =>
         ? body.images.filter((u) => typeof u === 'string' && /^data:image\//i.test(u)).slice(0, 10)
         : [];
       const evalScript = buildMuseEvalScript(prompt, expectMedia, expectVideo, refs);
-      let res = await ctx.webEval(pid, NEW_THREAD_URL, evalScript, { reload: true });
+      let res = checkedPage(await ctx.webEval(pid, NEW_THREAD_URL, evalScript, { reload: true }));
       if (res?.deliveryFailed) {
-        res = await ctx.webEval(pid, NEW_THREAD_URL, evalScript, { reload: true });
+        res = checkedPage(await ctx.webEval(pid, NEW_THREAD_URL, evalScript, { reload: true }));
       }
       if (res?.deliveryFailed) {
         return { status: 502, body: { error: 'Muse 消息未成功送达后端（仍在发送中），请检查网络或代理后重试' } };

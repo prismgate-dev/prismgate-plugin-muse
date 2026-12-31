@@ -1,6 +1,6 @@
 {
   "name": "@prismgate/plugin-muse",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "license": "MIT",
   "private": true,
   "files": [
@@ -8,6 +8,7 @@
     "README.md",
     "CHANGELOG.md",
     "icon.svg",
+    "session.mjs",
     "index.mjs"
   ],
   "prismGate": {
