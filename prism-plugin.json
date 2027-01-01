@@ -1,6 +1,6 @@
 {
   "id": "muse",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "protocolVersion": 1,
   "name": "Muse",
   "family": "Muse",
@@ -29,5 +29,11 @@
       "step": 30
     }
   ],
-  "entry": "index.mjs"
+  "entry": "index.mjs",
+  "permissions": {
+    "network": [
+      "muse.ai"
+    ],
+    "browser": true
+  }
 }

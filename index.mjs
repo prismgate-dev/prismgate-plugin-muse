@@ -50,15 +50,16 @@ function checkedPage(value) {
   return value;
 }
 
-async function readMuseUsage(active, session) {
+function count(value) {
+  const m = String(value ?? '').trim().match(/^(\d+(?:,\d{3})*(?:\.\d+)?)\s*(k|m|b|万|萬|亿|億)?$/i);
+  if (!m) return;
+  const unit = { k: 1e3, m: 1e6, b: 1e9, 万: 1e4, 萬: 1e4, 亿: 1e8, 億: 1e8 }[m[2]?.toLowerCase()] || 1;
+  const n = Math.round(Number(m[1].replaceAll(',', '')) * unit);
+  if (Number.isSafeInteger(n)) return n;
+}
+
+async function readMuseUsage(active, session, count) {
   const result = { quotas: [] };
-  function count(value) {
-    const m = String(value ?? '').trim().match(/^(\d+(?:,\d{3})*(?:\.\d+)?)\s*(k|m|b|万|萬|亿|億)?$/i);
-    if (!m) return;
-    const unit = { k: 1e3, m: 1e6, b: 1e9, 万: 1e4, 萬: 1e4, 亿: 1e8, 億: 1e8 }[m[2]?.toLowerCase()] || 1;
-    const n = Math.round(Number(m[1].replaceAll(',', '')) * unit);
-    if (Number.isSafeInteger(n)) return n;
-  }
   function reset(value) {
     if (!value) return;
     const raw = String(value).trim();
@@ -185,20 +186,77 @@ function localUsage(ctx, profileId, refreshAt, kind, taskId) {
   } catch { return {}; }
 }
 
+function compact(value) {
+  const unit = value >= 1e8 ? 1e8 : value >= 1e4 ? 1e4 : 1;
+  if (unit === 1) return value.toLocaleString('en-US');
+  return Number((value / unit).toFixed(2)) + (unit === 1e8 ? ' 亿' : ' 万');
+}
+
 function summary(info, stats) {
   const week = info.quotas?.find(q => q.label === '周额度百分比');
   return [
     week && '周额度已用 ' + Number((100 - week.remaining).toFixed(2)) + '%',
-    info.tokens != null && 'Tokens 剩余 ' + info.tokens,
-    info.spent != null && 'Tokens 已用 ' + info.spent,
+    info.tokens != null && 'Tokens 剩余 ' + compact(info.tokens),
+    info.spent != null && 'Tokens 已用 ' + compact(info.spent),
     '本地成功次数（对话 ' + (stats.chat || 0) + '、图片 ' + (stats.image || 0) + '、视频 ' + (stats.video || 0) + '）',
   ].filter(Boolean).join('；');
 }
 
+// 公共 Next.js 构建中的 fetchSubscriptionAction 标识。站点更换构建后允许回退到设置页。
+const SUBSCRIPTION_ACTION = '40c985ea28ddf1a46e03882544f090568fddef8571';
+
+async function subscriptionUsage(ctx, profileId) {
+  const response = await ctx.webFetch(profileId, SETTINGS_URL, {
+    method: 'POST', redirect: 'manual',
+    headers: { Origin: 'https://muse.ai', Accept: 'text/x-component',
+      'Content-Type': 'text/plain;charset=UTF-8', 'Next-Action': SUBSCRIPTION_ACTION },
+    body: JSON.stringify([{ includeAgreement: true }]),
+  });
+  checkResponse(response);
+  if (!response.ok) return null;
+  // Flight 数据按行分帧，其他帧可能不是 JSON。
+  for (const line of (await response.text()).split('\n')) {
+    if (!/^[\da-f]+:\{/.test(line)) continue;
+    let frame;
+    try { frame = JSON.parse(line.slice(line.indexOf(':') + 1)); } catch { continue; }
+    const sub = frame?.subscription;
+    if (frame?.success !== true || !sub) continue;
+    const tier = sub.tier?.name?.replace(/^Muse\s+/i, '').trim();
+    const percent = sub.usage?.percentUsed;
+    const refreshAt = sub.usage?.resetsAt * 1000;
+    // topupBalance 是内部计量单位，只有展示字段明确给出了词元数。
+    const label = String(sub.topupRowValueLabel ?? '').normalize('NFKC');
+    const m = label.match(/(?:剩余|剩餘|remaining)\s*([\d,.]+\s*[kmb万萬亿億]?)\s*(?:个|個)?\s*(?:词元|詞元|tokens?)|([\d,.]+\s*[kmb万萬亿億]?)\s*tokens?\s*(?:left|remaining|available)/i);
+    const tokens = count(m?.[1] ?? m?.[2]);
+    if (!tier || !Number.isFinite(percent) || percent < 0 || percent > 100 ||
+        tokens == null || !Number.isSafeInteger(refreshAt) || refreshAt < 1e12 || refreshAt >= 1e13) return null;
+    return { tier, tokens, refreshAt,
+      quotas: [{ label: '周额度百分比', total: 100, remaining: Number((100 - percent).toFixed(2)) }] };
+  }
+  return null;
+}
+
+// 被动探测也可能创建隐藏页，两个阶段共用同一个进程内队列。
+let pageQueue = Promise.resolve();
 async function collect(ctx, profileId, passiveOnly = false) {
+  if (!profileId) return null;
+  if (!passiveOnly && ctx.webFetch) {
+    try {
+      const info = await subscriptionUsage(ctx, profileId);
+      if (info) return info;
+    } catch (error) {
+      if (error?.markSessionFailure) throw error;
+    }
+  }
+  const task = pageQueue.then(() => collectPage(ctx, profileId, passiveOnly));
+  pageQueue = task.then(() => {}, () => {});
+  return task;
+}
+
+async function collectPage(ctx, profileId, passiveOnly) {
   if (!profileId || !ctx.webEval) return null;
   const probe = async active => {
-    const script = '(' + readMuseUsage.toString() + ')(' + active + ',' + museSession.toString() + ')';
+    const script = '(' + readMuseUsage.toString() + ')(' + active + ',' + museSession.toString() + ',' + count.toString() + ')';
     try {
       return checkedPage(await (active ? ctx.webEval(profileId, SETTINGS_URL, script, { reload: true })
         : ctx.webEval(profileId, WEB_URL, script, { passive: true })));
@@ -215,7 +273,6 @@ async function collect(ctx, profileId, passiveOnly = false) {
   for (const key of ['tier', 'tokens', 'refreshAt', 'spent']) info[key] = page?.[key] ?? quick?.[key];
   info.quotas = [...new Map([...(quick?.quotas || []), ...(page?.quotas || [])].map(q => [q.label, q])).values()];
   if (!info.tier && !info.quotas.length && info.tokens == null && info.spent == null) return null;
-  info.note = summary(info, localUsage(ctx, profileId, info.refreshAt));
   return info;
 }
 
@@ -643,13 +700,25 @@ export default ({ webProvider }) => {
       return null;
     },
     async readAccountInfo(ctx, { profileId }) {
+      const now = Date.now();
       for (const [id, entry] of readings) {
-        if (Date.now() - entry.started > 600000) readings.delete(id);
+        if (entry.expires !== Infinity && now - entry.started > 600000) readings.delete(id);
       }
-      const reading = { started: Date.now(), result: collect(ctx, profileId) };
-      readings.set(profileId, reading);
+      let reading = readings.get(profileId);
+      if (!reading || reading.expires <= now) {
+        reading = { started: now, expires: Infinity, result: collect(ctx, profileId) };
+        readings.set(profileId, reading);
+      }
       try {
-        return await reading.result;
+        const info = await reading.result;
+        if (!info) {
+          if (readings.get(profileId) === reading) readings.delete(profileId);
+          return null;
+        }
+        if (reading.expires === Infinity) {
+          reading.expires = Math.min(Date.now() + 60000, info.refreshAt || Infinity);
+        }
+        return { ...info, note: summary(info, localUsage(ctx, profileId, info.refreshAt)) };
       } catch (error) {
         if (readings.get(profileId) === reading) readings.delete(profileId);
         throw error;
@@ -819,7 +888,7 @@ export default ({ webProvider }) => {
 
   const sync = provider.syncWebAccount;
   if (sync) provider.syncWebAccount = async function(ctx, args = {}) {
-    readings.delete(args.profileId);
+    if (args.interactive) readings.delete(args.profileId);
     return sync.call(this, ctx, { ...args, refreshInfo: true });
   };
   const accounts = provider.accounts;

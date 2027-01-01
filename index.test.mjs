@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import plugin from './index.mjs';
 
-const spec = plugin({ webProvider: options => options });
+let spec;
+test.beforeEach(() => { spec = plugin({ webProvider: options => options }); });
 
 const account = { id: 'mock', profileId: 'test' };
 const response = (status, text = '') => ({ ok: status === 200, status, text: () => text });
@@ -158,11 +159,11 @@ test('中文面板、绝对时间、K/M 和已用与总量', async () => {
   assert.equal(info.tokens, 2500);
   assert.equal(info.quotas[0].remaining, 60);
   assert.equal(info.refreshAt, new Date(2030, 4, 6, 10).getTime());
-  const pair = await spec.readAccountInfo(fixture('Usage\nFree plan\n100% used\nExtra tokens\n1.5K / 2M\nResets on May 6, 2030'), account);
+  const pair = await spec.readAccountInfo(fixture('Usage\nFree plan\n100% used\nExtra tokens\n1.5K / 2M\nResets on May 6, 2030'), { profileId: 'pair' });
   assert.equal(pair.tokens, 1998500);
   assert.equal(pair.quotas[1].total, 2000000);
   assert.equal(pair.quotas[1].remaining, pair.tokens);
-  assert.match(pair.note, /已用 1500/);
+  assert.match(pair.note, /已用 1,500/);
   assert.equal(pair.refreshAt, Date.parse('May 6, 2030'));
 });
 
@@ -223,8 +224,8 @@ test('保活触发刷新，账号列表恢复 SDK 过滤的小数和动态说明
 test('已用 Tokens 不作为余额，普通页面异常不触发换号', async () => {
   const info = await spec.readAccountInfo(fixture('用量\n免费方案\n已用 10%\n额外 tokens 已使用 1.5K'), account);
   assert.equal(info.tokens, undefined);
-  assert.match(info.note, /Tokens 已用 1500/);
-  assert.equal(await spec.readAccountInfo({ webEval: async () => { throw Error('network'); } }, account), null);
+  assert.match(info.note, /Tokens 已用 1,500/);
+  assert.equal(await spec.readAccountInfo({ webEval: async () => { throw Error('network'); } }, { profileId: 'offline' }), null);
 });
 
 test('精准解析中文设置弹窗（使用情况 / 免费版 / 1月4日 / 剩余 10 亿个词元）', async () => {
@@ -253,5 +254,89 @@ test('精准解析中文设置弹窗（使用情况 / 免费版 / 1月4日 / 剩
   assert.equal(d.getMonth() + 1, 1);
   assert.equal(d.getDate(), 4);
   assert.match(info.note, /周额度已用 0%/);
-  assert.match(info.note, /Tokens 剩余 1000000000/);
+  assert.match(info.note, /Tokens 剩余 10 亿/);
+});
+
+function flight(label = '已使用 0%（剩余 10\u00a0亿个词元）') {
+  return response(200, '0:{"a":"$@1"}\n1:' + JSON.stringify({ success: true, subscription: {
+    tier: { name: 'Muse 免费版' }, usage: { percentUsed: 83, resetsAt: 1900000000 },
+    topupBalance: 40000000, topupRowValueLabel: label,
+  } }));
+}
+
+test('订阅直连不打开页面，按词元展示字段读取余额', async () => {
+  let pages = 0;
+  const info = await spec.readAccountInfo({ webEval() { pages++; }, webFetch(pid, url, init) {
+    assert.equal(pid, account.profileId);
+    assert.equal(url, 'https://muse.ai/?settings_tab=general');
+    assert.equal(init.method, 'POST');
+    assert.equal(init.headers.Origin, 'https://muse.ai');
+    assert.ok(init.headers['Next-Action']);
+    return flight();
+  } }, account);
+  assert.equal(pages, 0);
+  assert.equal(info.tier, '免费版');
+  assert.equal(info.tokens, 1e9);
+  assert.equal(info.quotas[0].remaining, 17);
+  assert.equal(info.refreshAt, 1900000000000);
+  assert.match(info.note, /Tokens 剩余 10 亿/);
+});
+
+test('接口不可用或数据不全时降级，失败结果不缓存', async () => {
+  const ctx = fixture('Usage\nFree plan\n20% used\nAdditional tokens: 500\nResets in 1d');
+  for (const res of [response(404), response(200, '1:{'), flight('unknown'), null]) {
+    ctx.webFetch = () => { if (!res) throw Error('offline'); return res; };
+    const info = await spec.readAccountInfo(ctx, { profileId: String(ctx.calls.length) });
+    assert.equal(info.tokens, 500);
+    assert.deepEqual(ctx.calls.at(-1)[2], { reload: true });
+  }
+  assert.equal(await spec.readAccountInfo(fetchSequence(response(404)), account), null);
+  assert.equal((await spec.readAccountInfo(fetchSequence(flight()), account)).tokens, 1e9);
+});
+
+test('登录失效和验证直接抛错，之后可重试', async () => {
+  let pages = 0;
+  for (const [res, reason] of [[response(401), 'expired'], [response(403), 'verification'],
+    [{ status: 302, headers: { location: '/login' } }, 'expired']]) {
+    await assert.rejects(spec.readAccountInfo({ ...fetchSequence(res), webEval() { pages++; } }, account),
+      e => e.markSessionFailure === reason);
+  }
+  assert.equal(pages, 0);
+});
+
+test('多个账号的被动和主动页面采集串行，抛错释放队列', async () => {
+  let active = 0, peak = 0;
+  const ctx = { async webEval(pid, url, script, opts) {
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setImmediate(resolve));
+    active--;
+    if (pid === 'bad') return { markSessionFailure: 'expired' };
+    return opts.passive ? null : { tokens: Number(pid) };
+  } };
+  const results = await Promise.allSettled(['bad', '1', '2'].map(profileId => spec.readAccountInfo(ctx, { profileId })));
+  assert.equal(peak, 1);
+  assert.equal(results[0].reason.markSessionFailure, 'expired');
+  assert.deepEqual(results.slice(1).map(x => x.value.tokens), [1, 2]);
+});
+
+test('同一账号并发合并，60 秒后重读，账号之间独立', async t => {
+  let now = 1800000000000, calls = 0;
+  t.mock.method(Date, 'now', () => now);
+  const ctx = { webFetch() { calls++; return flight('25K tokens remaining'); } };
+  const read = () => spec.readAccountInfo(ctx, account);
+  await Promise.all([read(), read(), read()]);
+  now += 59999;
+  assert.match((await read()).note, /Tokens 剩余 2.5 万/);
+  assert.equal(calls, 1);
+  await spec.readAccountInfo(ctx, { profileId: 'other' });
+  assert.equal(calls, 2);
+  now++;
+  await read();
+  assert.equal(calls, 3);
+});
+
+test('已用和剩余分别紧凑显示，数值保持原精度', async () => {
+  const info = await spec.readAccountInfo({ webEval: () => ({ tokens: 1500, spent: 25000 }) }, account);
+  assert.match(info.note, /Tokens 剩余 1,500；Tokens 已用 2.5 万/);
+  assert.equal(info.spent, 25000);
 });
