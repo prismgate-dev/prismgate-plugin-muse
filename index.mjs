@@ -29,6 +29,16 @@ function museSession(doc = document) {
   return { signedIn: visible('[data-testid="hatch-status-panel-sliding-surface"], [data-testid="account-email"], [data-testid="account-name"]') };
 }
 
+async function waitForMuseSession(session) {
+  // 新打开的页面可能还没渲染账号控件。登录页和验证页立即返回。
+  for (let i = 0; i < 10; i++) {
+    const state = session();
+    if (state.signedIn || state.markSessionFailure) return state;
+    await new Promise(resolve => setTimeout(resolve, 150));
+  }
+  return session();
+}
+
 function checkedPage(value) {
   if (value?.markSessionFailure === 'verification') failSession('verification', '请在 Muse 网页完成验证');
   if (value?.markSessionFailure === 'expired') failSession('expired', 'Muse 登录已失效，请重新登录');
@@ -532,8 +542,21 @@ export default ({ webProvider }) =>
       if (/<title[^>]*>\s*(?:Log in|Sign in|登录)(?:\s|<)|<form\b[^>]*action=["'][^"']*\/login/i.test(html)) {
         failSession('expired', 'Muse 登录已失效，请重新登录');
       }
-      const state = checkedPage(await ctx.webEval?.(account.profileId, WEB_URL,
-        '(' + museSession.toString() + ')()', { passive: true }).catch(() => null));
+      const probe = async (script, options) => {
+        try {
+          return checkedPage(await ctx.webEval(account.profileId, WEB_URL, script, options));
+        } catch (error) {
+          if (error?.markSessionFailure) throw error;
+          return null;
+        }
+      };
+      let state;
+      if (ctx.webEval) {
+        state = await probe('(' + museSession.toString() + ')()', { passive: true });
+        if (!state?.signedIn) {
+          state = await probe('(' + waitForMuseSession.toString() + ')(' + museSession.toString() + ')');
+        }
+      }
       return MODELS.map((m) => ({ ...m, source: state?.signedIn ? 'live' : 'capability' }));
     },
     async execute(ctx, { kind, model, body, account, profileId, task, remote }) {

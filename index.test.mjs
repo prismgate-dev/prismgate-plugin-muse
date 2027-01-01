@@ -40,3 +40,33 @@ test('聊天正文不影响账号判断，保留正常视频轮询', async () =>
   const result = await spec.execute(ctx, { account, task: true, remote: 'https://muse.ai/thread/mock' });
   assert.equal(result.state, 'processing');
 });
+
+test('已登录时直接返回 live，页面尚未就绪时仅主动复查一次', async () => {
+  for (const initial of [null, { signedIn: false }, { signedIn: true }]) {
+    const calls = [];
+    const ctx = { ...fetchSequence(response(200)), webEval: async (_, url, script, options) => {
+      calls.push(!!options?.passive);
+      return options?.passive ? initial : { signedIn: true };
+    } };
+    const models = await spec.discoverModels(ctx, account);
+    assert.deepEqual(calls, initial?.signedIn ? [true] : [true, false]);
+    assert.equal(models.length, 5);
+    assert.ok(models.every(m => m.source === 'live'));
+  }
+});
+
+test('残留 Cookie 不能覆盖失效、验证或未确认的会话', async () => {
+  const stale = { ...account, session: { cookies: [{ name: 'hatch_sess', value: 'old' }] } };
+  for (const failure of ['expired', 'verification']) {
+    for (const passive of [true, false]) {
+      let calls = 0;
+      const ctx = { ...fetchSequence(response(200)), webEval: async () =>
+        ++calls === (passive ? 1 : 2) ? { markSessionFailure: failure } : null };
+      await assert.rejects(spec.discoverModels(ctx, stale), e => e.markSessionFailure === failure);
+      assert.equal(calls, passive ? 1 : 2);
+    }
+  }
+  const ctx = { ...fetchSequence(response(200)), webEval: async () => ({ signedIn: false }) };
+  const models = await spec.discoverModels(ctx, stale);
+  assert.ok(models.every(m => m.source === 'capability'));
+});
