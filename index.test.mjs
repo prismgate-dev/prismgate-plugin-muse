@@ -226,3 +226,32 @@ test('已用 Tokens 不作为余额，普通页面异常不触发换号', async 
   assert.match(info.note, /Tokens 已用 1500/);
   assert.equal(await spec.readAccountInfo({ webEval: async () => { throw Error('network'); } }, account), null);
 });
+
+test('精准解析中文设置弹窗（使用情况 / 免费版 / 1月4日 / 剩余 10 亿个词元）', async () => {
+  const dialogText = [
+    '设置',
+    '通用',
+    'Meta 账户',
+    '使用情况',
+    '免费版',
+    '已使用 0%',
+    '周限额重置时间: 1月4日',
+    '额外的使用额度',
+    '已使用 0%（剩余 10 亿个词元）',
+    '从不过期',
+    '升级',
+    '语言',
+    '外观',
+  ].join('\n');
+  const info = await spec.readAccountInfo(fixture(dialogText), account);
+  assert.equal(info.tier, '免费版');
+  assert.equal(info.tokens, 1_000_000_000);
+  assert.equal(info.quotas[0].label, '周额度百分比');
+  assert.equal(info.quotas[0].remaining, 100);
+  assert.ok(Number.isSafeInteger(info.refreshAt));
+  const d = new Date(info.refreshAt);
+  assert.equal(d.getMonth() + 1, 1);
+  assert.equal(d.getDate(), 4);
+  assert.match(info.note, /周额度已用 0%/);
+  assert.match(info.note, /Tokens 剩余 1000000000/);
+});

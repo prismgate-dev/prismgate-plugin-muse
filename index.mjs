@@ -53,9 +53,10 @@ function checkedPage(value) {
 async function readMuseUsage(active, session) {
   const result = { quotas: [] };
   function count(value) {
-    const m = String(value).trim().match(/^(\d+(?:,\d{3})*(?:\.\d+)?)\s*([km]?)$/i);
+    const m = String(value ?? '').trim().match(/^(\d+(?:,\d{3})*(?:\.\d+)?)\s*(k|m|b|万|萬|亿|億)?$/i);
     if (!m) return;
-    const n = Number(m[1].replaceAll(',', '')) * ({ k: 1000, m: 1000000 }[m[2].toLowerCase()] || 1);
+    const unit = { k: 1e3, m: 1e6, b: 1e9, 万: 1e4, 萬: 1e4, 亿: 1e8, 億: 1e8 }[m[2]?.toLowerCase()] || 1;
+    const n = Math.round(Number(m[1].replaceAll(',', '')) * unit);
     if (Number.isSafeInteger(n)) return n;
   }
   function reset(value) {
@@ -66,13 +67,21 @@ async function readMuseUsage(active, session) {
     if (d || h || m) time = Date.now() + ((d || 0) * 1440 + (h || 0) * 60 + Number(m || 0)) * 60000;
     else if (/^\d{10,13}$/.test(raw)) time = Number(raw) * (raw.length === 10 ? 1000 : 1);
     else {
-      const date = raw.replace(/年|月/g, '/').replace(/日/g, '').replace(/\s+at\s+/i, ' ');
-      time = Date.parse(date);
-      if (Number.isFinite(time) && !/\b\d{4}\b/.test(date)) {
-        const next = new Date(time);
-        next.setFullYear(new Date().getFullYear());
+      const md = raw.match(/^(\d{1,2})\s*(?:月|\/|-)\s*(\d{1,2})\s*日?(?:\s+(\d{1,2}):(\d{2}))?$/);
+      if (md) {
+        const now = new Date();
+        const next = new Date(now.getFullYear(), Number(md[1]) - 1, Number(md[2]), Number(md[3] || 0), Number(md[4] || 0));
         if (+next < Date.now()) next.setFullYear(next.getFullYear() + 1);
         time = +next;
+      } else {
+        const date = raw.replace(/年|月/g, '/').replace(/日/g, '').replace(/\s+at\s+/i, ' ');
+        time = Date.parse(date);
+        if (Number.isFinite(time) && !/\b\d{4}\b/.test(date)) {
+          const next = new Date(time);
+          next.setFullYear(new Date().getFullYear());
+          if (+next < Date.now()) next.setFullYear(next.getFullYear() + 1);
+          time = +next;
+        }
       }
     }
     if (Number.isSafeInteger(time) && time >= 1e12 && time < 1e13) return time;
@@ -104,26 +113,37 @@ async function readMuseUsage(active, session) {
       }
     }
   }
+  function parseLines(lines) {
+    const start = lines.findIndex(x => /^(Usage|用量|使用量|使用情况|使用情況)$/i.test(x));
+    if (start < 0) return false;
+    const section = lines.slice(start + 1);
+    const end = section.findIndex(x => /^(Language|语言|語言|Appearance|外观|外觀)$/i.test(x));
+    const rows = end < 0 ? section : section.slice(0, end);
+    const text = rows.join('\n');
+    const pct = text.match(/(?<![\d.-])(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used\b|已使用|已用)|已(?:使)?用\s*(\d{1,3}(?:\.\d+)?)\s*%/i);
+    const tokenText = text.match(/(?:(?:additional|extra|available|remaining)\s*tokens?|(?:额外的使用额度|額外的使用額度|额外额度|額外額度)|(?:额外|額外|可用|剩余|剩餘)\s*(?:tokens?|词元|詞元|代币|代幣|令牌)?)\s*:?\s*([^\n]*(?:\n[^\n]*)?)/i)?.[1] ?? '';
+    const pair = tokenText.match(/^(?:(?:used|已使用|已用)\s*:?\s*)?([\d,.]+\s*(?:[kmb]|万|萬|亿|億)?)\s*(?:used|已用)?\s*\/\s*([\d,.]+\s*(?:[kmb]|万|萬|亿|億)?)(?!\s*%)/i);
+    const spentOnly = tokenText.match(/^(?:used|已使用|已用)\s*:?\s*([\d,.]+\s*(?:[kmb]|万|萬|亿|億)?)(?!\s*%)/i);
+    const single = tokenText.match(/^([\d,.]+\s*(?:[kmb]|万|萬|亿|億)?)(?!\s*%)\s*(used|已用|已使用)?/i);
+    const remaining = text.match(/(?:剩余|剩餘)\s*([\d,.]+\s*(?:[kmb]|万|萬|亿|億)?)\s*(?:个|個)?\s*(?:词元|詞元|tokens?|代币|代幣|令牌)|([\d,.]+\s*(?:[kmb]|万|萬|亿|億)?)\s*(?:个|個)?\s*(?:tokens?|词元|詞元)\s*(?:left|remaining|available)/i);
+    const remainingVal = remaining?.[1] ?? remaining?.[2];
+    const when = text.match(/resets?\s+(?:in|on|at)\s+([^\n]+)|(?:将于|將於|还有|還有)\s*([^\n]+?)\s*(?:后|後)?重置|(?:周限额|週限額)?重置(?:时间|時間)?\s*:?\s*([^\n]+)/i);
+    merge(rows.find(x => /^(?:(?:free|pro|plus|ultra|premium|basic|business|enterprise|team)(?: plan)?|(?:免费|免費|专业|專業|高级|高級|基础|基礎|旗舰|旗艦)(?:版)?(?:方案|计划|計劃)?)$/i.test(x)),
+      pct?.[1] ?? pct?.[2],
+      remainingVal ?? (pair || single?.[2] ? undefined : single?.[1]),
+      pair?.[1] ?? spentOnly?.[1] ?? (single?.[2] ? single[1] : undefined), pair?.[2], when?.[1] ?? when?.[2] ?? when?.[3]);
+    return true;
+  }
   function panel() {
+    let matched = false;
     for (const el of document.querySelectorAll('[role="dialog"], dialog[open], [aria-modal="true"]')) {
       if (!el.getClientRects().length || document.defaultView.getComputedStyle(el).visibility === 'hidden') continue;
       const lines = (el.innerText || '').normalize('NFKC').split(/\r?\n/).map(x => x.trim());
-      const start = lines.findIndex(x => /^(Usage|用量|使用量)$/i.test(x));
-      if (start < 0) continue;
-      const section = lines.slice(start + 1);
-      const end = section.findIndex(x => /^(Language|语言|語言)/i.test(x));
-      const rows = end < 0 ? section : section.slice(0, end);
-      const text = rows.join('\n');
-      const pct = text.match(/(?<![\d.-])(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used\b|已使用|已用)|已(?:使)?用\s*(\d{1,3}(?:\.\d+)?)\s*%/i);
-      const tokenText = text.match(/(?:(?:additional|extra|available|remaining)\s*tokens?|(?:额外|額外|可用|剩余|剩餘)\s*(?:tokens?|代币|代幣|令牌)?)\s*:?\s*([^\n]*(?:\n[^\n]*)?)/i)?.[1] ?? '';
-      const pair = tokenText.match(/^(?:(?:used|已使用|已用)\s*:?\s*)?([\d,.]+\s*[km]?)\s*(?:used|已用)?\s*\/\s*([\d,.]+\s*[km]?)/i);
-      const spentOnly = tokenText.match(/^(?:used|已使用|已用)\s*:?\s*([\d,.]+\s*[km]?)/i);
-      const single = tokenText.match(/^([\d,.]+\s*[km]?)\s*(used|已用|已使用)?/i);
-      const remaining = text.match(/([\d,.]+\s*[km]?)\s*tokens?\s*(?:left|remaining|available)/i);
-      const when = text.match(/resets?\s+(?:in|on|at)\s+([^\n]+)|(?:将于|將於|还有|還有)\s*([^\n]+?)\s*(?:后|後)?重置|重置(?:时间|時間)?\s*:?\s*([^\n]+)/i);
-      merge(rows.find(x => /(?: plan|方案|计划|計劃|版)$/i.test(x)), pct?.[1] ?? pct?.[2],
-        pair || single?.[2] ? undefined : single?.[1] ?? remaining?.[1],
-        pair?.[1] ?? spentOnly?.[1] ?? (single?.[2] ? single[1] : undefined), pair?.[2], when?.[1] ?? when?.[2] ?? when?.[3]);
+      if (parseLines(lines)) matched = true;
+    }
+    if (!matched && (active || /[?&]settings_tab=/.test(document.URL)) && document.body?.innerText) {
+      const lines = (document.body.innerText || '').normalize('NFKC').split(/\r?\n/).map(x => x.trim());
+      if (lines.some(x => /^(Language|语言|語言|Meta 账户|Meta Account)$/i.test(x))) parseLines(lines);
     }
   }
   const initial = session();
