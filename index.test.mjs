@@ -117,3 +117,112 @@ test('视频轮询跨调用累计时间，实时读取自定义超时', async t 
   assert.match((await poll()).body.error, /超时/);
   assert.equal(polls, 2);
 });
+
+import { runInNewContext } from 'node:vm';
+
+function fixture(text, { path = '/', json, delay = 0 } = {}) {
+  const calls = [];
+  let ticks = 0;
+  const document = {
+    URL: 'https://muse.ai' + path,
+    defaultView: { getComputedStyle: () => ({ visibility: 'visible' }) },
+    querySelectorAll: selector => selector.startsWith('[role=') && ticks >= delay && text
+      ? [{ innerText: text, getClientRects: () => [1] }] : [],
+  };
+  return { calls, ticks: () => ticks, async webEval(pid, url, script, opts) {
+    calls.push([pid, url, opts]);
+    if (opts?.passive && !json) return null;
+    return runInNewContext(script, { document, URL, Date, __NEXT_DATA__: json,
+      setTimeout(fn, ms) { assert.equal(ms, 200); ticks++; fn(); } });
+  } };
+}
+
+test('关闭登录页后直开设置，等待延迟渲染并读取周额度、余额和相对时间', async t => {
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const ctx = fixture('Usage\nPro plan\n32.5% used\nResets in 3d 4h\nAdditional tokens: 1,500\nLanguage\nprivate@example.org', { delay: 25 });
+  const info = await spec.readAccountInfo(ctx, account);
+  assert.deepEqual(ctx.calls, [['test', 'https://muse.ai/', { passive: true }],
+    ['test', 'https://muse.ai/?settings_tab=general', undefined]]);
+  assert.equal(ctx.ticks(), 25);
+  assert.equal(info.tier, 'Pro plan');
+  assert.equal(info.tokens, 1500);
+  assert.equal(info.refreshAt, now + 76 * 3600000);
+  assert.equal(JSON.stringify(info.quotas), JSON.stringify([{ label: '周额度百分比', total: 100, remaining: 67.5 }]));
+  assert.doesNotMatch(info.note, /private/);
+});
+
+test('中文面板、绝对时间、K/M 和已用与总量', async () => {
+  const info = await spec.readAccountInfo(fixture('用量\n专业版方案\n已使用 40%\n额外 tokens 2.5K\n将于 2030年5月6日 10:00 重置'), account);
+  assert.equal(info.tier, '专业版方案');
+  assert.equal(info.tokens, 2500);
+  assert.equal(info.quotas[0].remaining, 60);
+  assert.equal(info.refreshAt, new Date(2030, 4, 6, 10).getTime());
+  const pair = await spec.readAccountInfo(fixture('Usage\nFree plan\n100% used\nExtra tokens\n1.5K / 2M\nResets on May 6, 2030'), account);
+  assert.equal(pair.tokens, 1998500);
+  assert.equal(pair.quotas[1].total, 2000000);
+  assert.equal(pair.quotas[1].remaining, pair.tokens);
+  assert.match(pair.note, /已用 1500/);
+  assert.equal(pair.refreshAt, Date.parse('May 6, 2030'));
+});
+
+test('注入状态完整时只被动读取一次，零余额有效', async () => {
+  const ctx = fixture(null, { json: { props: { pageProps: { account: { plan: 'Plus plan',
+    usage: { weekly: { usedPercent: 25, resetAt: 1900000000 }, tokens: { used: 200, total: 200 } } } } } } });
+  const info = await spec.readAccountInfo(ctx, account);
+  assert.equal(ctx.calls.length, 1);
+  assert.equal(info.tokens, 0);
+  assert.equal(info.refreshAt, 1900000000000);
+  assert.equal(info.quotas[0].remaining, 75);
+});
+
+test('设置页登录失效和验证精准抛错，空面板最多等待八秒', async () => {
+  for (const [path, reason] of [['/login', 'expired'], ['/challenge', 'verification']]) {
+    await assert.rejects(spec.readAccountInfo(fixture(null, { path }), account), e => e.markSessionFailure === reason);
+  }
+  const empty = fixture('Chat\nPro plan\n100% used');
+  assert.equal(await spec.readAccountInfo(empty, account), null);
+  assert.equal(empty.ticks(), 40);
+});
+
+test('成功计数按账号隔离，视频重复轮询去重，到期清零', async t => {
+  const values = new Map();
+  const store = { read: k => values.get(k), save: (k, v) => values.set(k, v) };
+  const now = Date.now();
+  const clock = t.mock.method(Date, 'now', () => now);
+  const ctx = { store, webEval: async (_, url, script, opts) => opts?.passive
+    ? { tier: 'Pro plan', quotas: [{ label: '周额度百分比', remaining: 60, total: 100 }], tokens: 50, refreshAt: Date.now() + 1000 }
+    : { text: 'ok', images: ['image'], videos: ['video'] } };
+  await spec.readAccountInfo(ctx, account);
+  for (const model of ['muse-spark', 'muse-image']) await spec.execute(ctx, { model, account, body: { prompt: 'private' } });
+  for (let i = 0; i < 2; i++) await spec.execute(ctx, { account, task: true, model: 'muse-video', remote: 'https://muse.ai/thread/a#pg-started=' + now });
+  assert.match((await spec.readAccountInfo(ctx, account)).note, /对话 1、图片 1、视频 1/);
+  assert.match((await spec.readAccountInfo(ctx, { profileId: 'other' })).note, /对话 0/);
+  clock.mock.mockImplementation(() => now + 2000);
+  assert.match((await spec.readAccountInfo(ctx, account)).note, /对话 0、图片 0、视频 0/);
+});
+
+test('保活触发刷新，账号列表恢复 SDK 过滤的小数和动态说明', async () => {
+  const provider = plugin({ webProvider: options => ({
+    async syncWebAccount(ctx, args) {
+      assert.equal(args.refreshInfo, true);
+      await options.readAccountInfo(ctx, args);
+    },
+    async accounts() {
+      return [{ ...account, accountInfo: { checkedAt: Date.now(), quotas: [], note: '默认说明' } }];
+    },
+  }) });
+  const ctx = fixture('Usage\nUltra plan\n32.5% used\nAdditional tokens: 1,500\nResets in 1d');
+  await provider.syncWebAccount(ctx, account);
+  const [row] = await provider.accounts(ctx, 'accounts', { includeBenefits: true });
+  assert.equal(row.accountInfo.quotas[0].remaining, 67.5);
+  assert.match(row.accountInfo.note, /本地成功次数/);
+  assert.equal(ctx.calls.length, 2);
+});
+
+test('已用 Tokens 不作为余额，普通页面异常不触发换号', async () => {
+  const info = await spec.readAccountInfo(fixture('用量\n免费方案\n已用 10%\n额外 tokens 已使用 1.5K'), account);
+  assert.equal(info.tokens, undefined);
+  assert.match(info.note, /Tokens 已用 1500/);
+  assert.equal(await spec.readAccountInfo({ webEval: async () => { throw Error('network'); } }, account), null);
+});

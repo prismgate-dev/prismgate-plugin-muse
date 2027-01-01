@@ -50,60 +50,153 @@ function checkedPage(value) {
   return value;
 }
 
-async function readMuseUsage(settingsUrl, session) {
-  const state = session();
-  if (state.markSessionFailure) return state;
-  function readPanel(doc) {
-    for (const dialog of doc.querySelectorAll('[role="dialog"], dialog[open], [aria-modal="true"]')) {
-      if (!dialog.getClientRects().length || doc.defaultView.getComputedStyle(dialog).visibility === 'hidden') {
-        continue;
+async function readMuseUsage(active, session) {
+  const result = { quotas: [] };
+  function count(value) {
+    const m = String(value).trim().match(/^(\d+(?:,\d{3})*(?:\.\d+)?)\s*([km]?)$/i);
+    if (!m) return;
+    const n = Number(m[1].replaceAll(',', '')) * ({ k: 1000, m: 1000000 }[m[2].toLowerCase()] || 1);
+    if (Number.isSafeInteger(n)) return n;
+  }
+  function reset(value) {
+    if (!value) return;
+    const raw = String(value).trim();
+    const [, d, h, m] = raw.match(/^(?:(\d+)\s*(?:days?|d|天|日))?\s*(?:(\d+)\s*(?:hours?|hrs?|h|小时|小時))?\s*(?:(\d+)\s*(?:minutes?|mins?|m|分钟|分鐘))?/i);
+    let time;
+    if (d || h || m) time = Date.now() + ((d || 0) * 1440 + (h || 0) * 60 + Number(m || 0)) * 60000;
+    else if (/^\d{10,13}$/.test(raw)) time = Number(raw) * (raw.length === 10 ? 1000 : 1);
+    else {
+      const date = raw.replace(/年|月/g, '/').replace(/日/g, '').replace(/\s+at\s+/i, ' ');
+      time = Date.parse(date);
+      if (Number.isFinite(time) && !/\b\d{4}\b/.test(date)) {
+        const next = new Date(time);
+        next.setFullYear(new Date().getFullYear());
+        if (+next < Date.now()) next.setFullYear(next.getFullYear() + 1);
+        time = +next;
       }
-      const lines = (dialog.innerText || '').normalize('NFKC').split(/\r?\n/).map(line => line.trim());
-      const start = lines.findIndex(line => /^(Usage|用量|使用量)$/i.test(line));
+    }
+    if (Number.isSafeInteger(time) && time >= 1e12 && time < 1e13) return time;
+  }
+  function merge(tier, percent, balance, used, total, refresh) {
+    if (typeof tier === 'string' && /^(?:(?:free|pro|plus|ultra|premium|basic|business|enterprise|team)(?: plan)?|(?:免费|免費|专业|專業|高级|高級|基础|基礎|旗舰|旗艦)(?:版)?(?:方案|计划|計劃)?)$/i.test(tier)) result.tier = tier;
+    if (/^\d+(?:\.\d+)?$/.test(String(percent)) && Number(percent) <= 100) result.percent = Number(percent);
+    const limit = count(total), spent = count(used);
+    const left = count(balance) ?? (spent <= limit ? limit - spent : undefined);
+    if (left != null) result.tokens = left;
+    if (limit > 0 && left <= limit) result.total = limit;
+    if (spent != null) result.spent = spent;
+    result.refreshAt = reset(refresh) ?? result.refreshAt;
+  }
+  function json(root) {
+    // 仅检查已知账号路径，不遍历聊天、附件或用户文本。
+    for (const base of [root?.props?.pageProps, root?.data, root]) {
+      for (const account of [base?.account, base?.currentUser, base?.viewer, base?.user, base]) {
+        if (!account) continue;
+        const usage = account.usage ?? account;
+        const week = usage.weekly ?? usage.weeklyUsage ?? usage;
+        const tokens = usage.tokens ?? account.tokens;
+        const plan = account.subscription?.plan ?? account.plan ?? account.tier;
+        merge(plan?.name ?? plan ?? account.subscription?.tier,
+          week.usedPercent ?? week.percentUsed ?? week.weeklyUsedPercent ?? week.weekly_used_percent,
+          tokens?.remaining ?? tokens?.balance ?? usage.tokenBalance ?? usage.additionalTokens ?? usage.remaining_tokens ?? tokens,
+          tokens?.used ?? usage.tokensUsed, tokens?.total ?? usage.tokensTotal,
+          week.resetAt ?? week.resetsAt ?? week.reset_at ?? week.refreshAt);
+      }
+    }
+  }
+  function panel() {
+    for (const el of document.querySelectorAll('[role="dialog"], dialog[open], [aria-modal="true"]')) {
+      if (!el.getClientRects().length || document.defaultView.getComputedStyle(el).visibility === 'hidden') continue;
+      const lines = (el.innerText || '').normalize('NFKC').split(/\r?\n/).map(x => x.trim());
+      const start = lines.findIndex(x => /^(Usage|用量|使用量)$/i.test(x));
       if (start < 0) continue;
       const section = lines.slice(start + 1);
-      const end = section.findIndex(line => /^(Language|语言|語言|Additional tokens|Extra tokens|额外|額外)/i.test(line));
-      const usage = end < 0 ? section : section.slice(0, end);
-      const tier = usage.find(line => /^[\p{L}\d +_-]{1,34}(?: plan|方案|计划|計劃)$/iu.test(line));
-      const percent = usage.join(' ').match(/(?<![\d.-])(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used\b|已使用|已用)|已(?:使)?用\s*(\d{1,3}(?:\.\d+)?)\s*%/i);
-      const used = Number(percent?.[1] ?? percent?.[2]);
-      if (used >= 0 && used <= 100) return { tier, quotas: [{ label: '周额度百分比', total: 100, remaining: Number((100 - used).toFixed(6)) }] };
-      if (tier) return { tier, quotas: [] };
+      const end = section.findIndex(x => /^(Language|语言|語言)/i.test(x));
+      const rows = end < 0 ? section : section.slice(0, end);
+      const text = rows.join('\n');
+      const pct = text.match(/(?<![\d.-])(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used\b|已使用|已用)|已(?:使)?用\s*(\d{1,3}(?:\.\d+)?)\s*%/i);
+      const tokenText = text.match(/(?:(?:additional|extra|available|remaining)\s*tokens?|(?:额外|額外|可用|剩余|剩餘)\s*(?:tokens?|代币|代幣|令牌)?)\s*:?\s*([^\n]*(?:\n[^\n]*)?)/i)?.[1] ?? '';
+      const pair = tokenText.match(/^(?:(?:used|已使用|已用)\s*:?\s*)?([\d,.]+\s*[km]?)\s*(?:used|已用)?\s*\/\s*([\d,.]+\s*[km]?)/i);
+      const spentOnly = tokenText.match(/^(?:used|已使用|已用)\s*:?\s*([\d,.]+\s*[km]?)/i);
+      const single = tokenText.match(/^([\d,.]+\s*[km]?)\s*(used|已用|已使用)?/i);
+      const remaining = text.match(/([\d,.]+\s*[km]?)\s*tokens?\s*(?:left|remaining|available)/i);
+      const when = text.match(/resets?\s+(?:in|on|at)\s+([^\n]+)|(?:将于|將於|还有|還有)\s*([^\n]+?)\s*(?:后|後)?重置|重置(?:时间|時間)?\s*:?\s*([^\n]+)/i);
+      merge(rows.find(x => /(?: plan|方案|计划|計劃|版)$/i.test(x)), pct?.[1] ?? pct?.[2],
+        pair || single?.[2] ? undefined : single?.[1] ?? remaining?.[1],
+        pair?.[1] ?? spentOnly?.[1] ?? (single?.[2] ? single[1] : undefined), pair?.[2], when?.[1] ?? when?.[2] ?? when?.[3]);
     }
-    return null;
   }
-
-  const visible = readPanel(document);
-  if (visible?.tier && visible.quotas.length) return visible;
-
-  // 在同源 iframe 中打开 Muse 自带的设置入口，沿用当前账号会话。
-  const frame = document.createElement('iframe');
-  frame.setAttribute('aria-hidden', 'true');
-  frame.tabIndex = -1;
-  frame.style.cssText = 'position:fixed;left:-2000px;top:0;width:1280px;height:800px;border:0;pointer-events:none';
-  frame.src = settingsUrl;
-  let background = null;
+  const initial = session();
+  if (initial.markSessionFailure) return initial;
+  if (new URL(document.URL).origin !== 'https://muse.ai') return null;
   try {
-    document.body.append(frame);
-    const deadline = performance.now() + 2800;
-    while (performance.now() < deadline) {
-      if (frame.contentDocument?.URL?.startsWith('https://muse.ai/')) {
-        const state = session(frame.contentDocument);
-        if (state.markSessionFailure) return state;
-      }
-      if (frame.contentDocument?.URL === settingsUrl) {
-        background = readPanel(frame.contentDocument) || background;
-        if ((visible?.tier || background?.tier) && (visible?.quotas.length || background?.quotas.length)) break;
-      }
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-  } finally {
-    frame.remove();
+    json(globalThis.__NEXT_DATA__);
+    const injected = document.getElementById?.('__NEXT_DATA__')?.textContent;
+    if (injected && injected.length < 1000000) json(JSON.parse(injected));
+  } catch { /* 页面状态不可用时继续读取面板 */ }
+  const complete = () => result.tier && result.percent != null && result.tokens != null && result.refreshAt;
+  for (let i = 0; i <= (active ? 40 : 0); i++) {
+    const state = session();
+    if (state.markSessionFailure) return state;
+    if (!complete()) panel();
+    if (complete() || !active || i === 40) break;
+    await new Promise(resolve => setTimeout(resolve, 200));
   }
+  const { tier, percent, tokens, total, refreshAt, spent, quotas } = result;
+  if (!tier && percent == null && tokens == null && spent == null) return null;
+  if (percent != null) quotas.push({ label: '周额度百分比', total: 100, remaining: Number((100 - percent).toFixed(2)) });
+  if (tokens <= total) quotas.push({ label: 'Tokens', total, remaining: tokens });
+  return { tier, quotas, tokens, refreshAt, spent };
+}
 
-  const tier = visible?.tier || background?.tier;
-  const quotas = visible?.quotas.length ? visible.quotas : background?.quotas || [];
-  return tier || quotas.length ? { tier, quotas } : null;
+function localUsage(ctx, profileId, refreshAt, kind, taskId) {
+  const key = 'muse-usage/' + encodeURIComponent(profileId);
+  try {
+    const saved = ctx.store?.read?.(key);
+    const stats = saved && (!saved.until || saved.until > Date.now()) ? { ...saved } : {};
+    if (refreshAt > Date.now()) stats.until = refreshAt;
+    if (kind && (!taskId || !stats.recent?.includes(taskId))) {
+      stats[kind] = (stats[kind] || 0) + 1;
+      stats.last = Date.now();
+      if (taskId) stats.recent = [...(stats.recent || []).slice(-15), taskId];
+    }
+    if (kind || stats.until !== saved?.until) ctx.store?.save?.(key, stats);
+    return stats;
+  } catch { return {}; }
+}
+
+function summary(info, stats) {
+  const week = info.quotas?.find(q => q.label === '周额度百分比');
+  return [
+    week && '周额度已用 ' + Number((100 - week.remaining).toFixed(2)) + '%',
+    info.tokens != null && 'Tokens 剩余 ' + info.tokens,
+    info.spent != null && 'Tokens 已用 ' + info.spent,
+    '本地成功次数（对话 ' + (stats.chat || 0) + '、图片 ' + (stats.image || 0) + '、视频 ' + (stats.video || 0) + '）',
+  ].filter(Boolean).join('；');
+}
+
+async function collect(ctx, profileId, passiveOnly = false) {
+  if (!profileId || !ctx.webEval) return null;
+  const probe = async active => {
+    const script = '(' + readMuseUsage.toString() + ')(' + active + ',' + museSession.toString() + ')';
+    try {
+      return checkedPage(await (active ? ctx.webEval(profileId, SETTINGS_URL, script)
+        : ctx.webEval(profileId, WEB_URL, script, { passive: true })));
+    } catch (error) {
+      if (error?.markSessionFailure) throw error;
+      return null;
+    }
+  };
+  const quick = await probe(false);
+  if (passiveOnly) return quick;
+  const full = quick?.tier && quick.quotas?.some(q => q.label === '周额度百分比') && quick.tokens != null && quick.refreshAt;
+  const page = full ? quick : await probe(true);
+  const info = {};
+  for (const key of ['tier', 'tokens', 'refreshAt', 'spent']) info[key] = page?.[key] ?? quick?.[key];
+  info.quotas = [...new Map([...(quick?.quotas || []), ...(page?.quotas || [])].map(q => [q.label, q])).values()];
+  if (!info.tier && !info.quotas.length && info.tokens == null && info.spent == null) return null;
+  info.note = summary(info, localUsage(ctx, profileId, info.refreshAt));
+  return info;
 }
 
 const MODELS = [
@@ -499,8 +592,11 @@ function buildMuseEvalScript(prompt, expectMedia, expectVideo = false, refDataUr
   })()`;
 }
 
-export default ({ webProvider }) =>
-  sessionProvider(webProvider, {
+export default ({ webProvider }) => {
+  // SDK 在 5 秒时截止查询，且仅保留整数额度和固定说明。
+  // 列表可等待同一次查询完成，补回小数额度和本地统计。
+  const readings = new Map();
+  const provider = sessionProvider(webProvider, {
     id: 'muse',
     webUrl: WEB_URL,
     pageIdentity: function pageIdentity(origin, mask, reveal) {
@@ -527,9 +623,17 @@ export default ({ webProvider }) =>
       return null;
     },
     async readAccountInfo(ctx, { profileId }) {
-      if (!profileId || !ctx.webEval) return null;
-      const script = '(' + readMuseUsage.toString() + ')(' + JSON.stringify(SETTINGS_URL) + ',' + museSession.toString() + ')';
-      return checkedPage(await ctx.webEval(profileId, WEB_URL, script, { passive: true }).catch(() => null));
+      for (const [id, entry] of readings) {
+        if (Date.now() - entry.started > 600000) readings.delete(id);
+      }
+      const reading = { started: Date.now(), result: collect(ctx, profileId) };
+      readings.set(profileId, reading);
+      try {
+        return await reading.result;
+      } catch (error) {
+        if (readings.get(profileId) === reading) readings.delete(profileId);
+        throw error;
+      }
     },
     cookieDomains: ['muse.ai', '.muse.ai'],
     requiredCookies: ['hatch_sess'],
@@ -600,6 +704,7 @@ export default ({ webProvider }) =>
         const pollRes = checkedPage(reply);
         const videos = Array.isArray(pollRes?.videos) ? pollRes.videos : [];
         if (videos.length) {
+          localUsage(ctx, pid, null, 'video', String(startedAt));
           return {
             status: 200,
             state: 'succeeded',
@@ -623,7 +728,7 @@ export default ({ webProvider }) =>
           body: { status: 'failed', error: 'Muse 视频生成未返回媒体' + detail },
         };
       }
-      const usage = await this.readAccountInfo(ctx, { profileId: pid });
+      const usage = await collect(ctx, pid, true);
       if (usage?.quotas?.some(q => q.label === '周额度百分比' && q.remaining === 0)) return museRateLimit();
       const prompt = String(body?.prompt || body?.messages?.at?.(-1)?.content || '').trim();
       if (!prompt) return { status: 400, body: { error: '请提供提示词' } };
@@ -657,6 +762,7 @@ export default ({ webProvider }) =>
           const detail = res.text ? `（Muse 回复：${String(res.text).slice(0, 120)}）` : '';
           return { status: 502, body: { error: 'Muse 未返回所请求的媒体' + detail } };
         }
+        localUsage(ctx, pid, null, expectVideo ? 'video' : 'image');
         return {
           status: 200,
           state: 'succeeded',
@@ -669,6 +775,7 @@ export default ({ webProvider }) =>
         };
       }
       if (!res.text?.trim()) return { status: 502, body: { error: 'Muse 未返回文本' } };
+      localUsage(ctx, pid, null, 'chat');
       if (body?.stream) {
         const chunkPayload = JSON.stringify({
           id: 'chatcmpl-muse-' + Date.now(),
@@ -689,3 +796,28 @@ export default ({ webProvider }) =>
       };
     },
   });
+
+  const sync = provider.syncWebAccount;
+  if (sync) provider.syncWebAccount = async function(ctx, args = {}) {
+    readings.delete(args.profileId);
+    return sync.call(this, ctx, { ...args, refreshInfo: true });
+  };
+  const accounts = provider.accounts;
+  if (accounts) provider.accounts = async function(ctx, op, args = {}) {
+    const rows = await accounts.call(this, ctx, op, args);
+    if (op === 'removeAccount' || (op === 'sync' && args.failure)) readings.delete(args.profileId);
+    if (op !== 'accounts' || !args.includeBenefits) return rows;
+    await Promise.all(rows.map(async row => {
+      const reading = readings.get(row.profileId);
+      if (!reading || !row.accountInfo || row.enabled === false || args.pausedAccountIds?.includes(row.id) ||
+          reading.started > row.accountInfo.checkedAt || Date.now() - reading.started > 600000) return;
+      const info = await reading.result.catch(() => null);
+      if (!info || readings.get(row.profileId) !== reading) return;
+      const stats = localUsage(ctx, row.profileId);
+      row.accountInfo = { ...row.accountInfo, tier: info.tier ?? null, quotas: info.quotas,
+        tokens: info.tokens, refreshAt: info.refreshAt, note: summary(info, stats) };
+    }));
+    return rows;
+  };
+  return provider;
+};

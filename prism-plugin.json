@@ -1,13 +1,13 @@
 {
   "id": "muse",
-  "version": "1.0.6",
+  "version": "1.1.0",
   "protocolVersion": 1,
   "name": "Muse",
   "family": "Muse",
   "service": "muse2api",
   "summary": "使用 Muse 网页账号进行对话、生图（含 2.0）与两阶段异步视频创作，支持周用量同步与本地流式预览。",
   "notices": [
-    "刷新账号时会读取 Muse 套餐与周用量，必要时在后台加载用量面板。",
+    "登录、刷新和保活时自动读取 Muse 套餐、周用量、Tokens 与重置时间。",
     "仅显示可核实的数据。若刷新后仍无结果，可在 Muse 网页打开「设置 → 用量」再刷新。"
   ],
   "accountDriver": "web",
