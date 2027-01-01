@@ -165,7 +165,7 @@ async function readMuseUsage(active, session, count) {
   }
   const { tier, percent, tokens, total, refreshAt, spent, quotas } = result;
   if (!tier && percent == null && tokens == null && spent == null) return null;
-  if (percent != null) quotas.push({ label: '周额度百分比', total: 100, remaining: Number((100 - percent).toFixed(2)) });
+  if (percent != null) quotas.push({ label: '周额度百分比', total: 100, remaining: Number((100 - percent).toFixed(2)), unit: '%' });
   if (tokens <= total) quotas.push({ label: 'Tokens', total, remaining: tokens });
   return { tier, quotas, tokens, refreshAt, spent };
 }
@@ -231,7 +231,7 @@ async function subscriptionUsage(ctx, profileId) {
     if (!tier || !Number.isFinite(percent) || percent < 0 || percent > 100 ||
         tokens == null || !Number.isSafeInteger(refreshAt) || refreshAt < 1e12 || refreshAt >= 1e13) return null;
     return { tier, tokens, refreshAt,
-      quotas: [{ label: '周额度百分比', total: 100, remaining: Number((100 - percent).toFixed(2)) }] };
+      quotas: [{ label: '周额度百分比', total: 100, remaining: Number((100 - percent).toFixed(2)), unit: '%' }] };
   }
   return null;
 }
@@ -873,7 +873,8 @@ export default ({ webProvider }) => {
         if (reading.expires === Infinity) {
           reading.expires = Math.min(Date.now() + 60000, info.refreshAt || Infinity);
         }
-        return { ...info, note: summary(info, localUsage(ctx, profileId, info.refreshAt)) };
+        return { ...info, identityMissingHint: '未识别当前 Muse 助手',
+          note: summary(info, localUsage(ctx, profileId, info.refreshAt)) };
       } catch (error) {
         if (readings.get(profileId) === reading) readings.delete(profileId);
         throw error;
@@ -919,7 +920,7 @@ export default ({ webProvider }) => {
     async execute(ctx, { kind, model, body, account, profileId, task, remote }) {
       const pid = profileId || account.profileId;
       if (!pid) throw Error('缺少 Muse 网页会话，请先点击「网页登录」');
-      const cfg = ctx.store?.read?.('plugin-config/muse') || {};
+      const cfg = ctx.config?.get?.() ?? ctx.store?.read?.('plugin-config/muse') ?? {};
       const timeoutMs = (cfg.pollTimeoutSec ?? 240) * 1000;
       if (task && remote && /^https:\/\/muse\.ai\/thread\/[^/?#]+/i.test(String(remote))) {
         const threadUrl = new URL(remote);
@@ -1065,7 +1066,8 @@ export default ({ webProvider }) => {
       if (!info || readings.get(row.profileId) !== reading) return;
       const stats = localUsage(ctx, row.profileId);
       row.accountInfo = { ...row.accountInfo, tier: info.tier ?? null, quotas: info.quotas,
-        tokens: info.tokens, refreshAt: info.refreshAt, note: summary(info, stats) };
+        tokens: info.tokens, refreshAt: info.refreshAt, identityMissingHint: '未识别当前 Muse 助手',
+        note: summary(info, stats) };
     }));
     return rows;
   };

@@ -149,7 +149,8 @@ test('关闭登录页后直开设置，等待延迟渲染并读取周额度、�
   assert.equal(info.tier, 'Pro plan');
   assert.equal(info.tokens, 1500);
   assert.equal(info.refreshAt, now + 76 * 3600000);
-  assert.equal(JSON.stringify(info.quotas), JSON.stringify([{ label: '周额度百分比', total: 100, remaining: 67.5 }]));
+  assert.equal(JSON.stringify(info.quotas), JSON.stringify([{ label: '周额度百分比', total: 100, remaining: 67.5, unit: '%' }]));
+  assert.equal(info.identityMissingHint, '未识别当前 Muse 助手');
   assert.doesNotMatch(info.note, /private/);
 });
 
@@ -158,6 +159,7 @@ test('中文面板、绝对时间、K/M 和已用与总量', async () => {
   assert.equal(info.tier, '专业版方案');
   assert.equal(info.tokens, 2500);
   assert.equal(info.quotas[0].remaining, 60);
+  assert.equal(info.quotas[0].unit, '%');
   assert.equal(info.refreshAt, new Date(2030, 4, 6, 10).getTime());
   const pair = await spec.readAccountInfo(fixture('Usage\nFree plan\n100% used\nExtra tokens\n1.5K / 2M\nResets on May 6, 2030'), { profileId: 'pair' });
   assert.equal(pair.tokens, 1998500);
@@ -217,6 +219,8 @@ test('保活触发刷新，账号列表恢复 SDK 过滤的小数和动态说明
   await provider.syncWebAccount(ctx, account);
   const [row] = await provider.accounts(ctx, 'accounts', { includeBenefits: true });
   assert.equal(row.accountInfo.quotas[0].remaining, 67.5);
+  assert.equal(row.accountInfo.quotas[0].unit, '%');
+  assert.equal(row.accountInfo.identityMissingHint, '未识别当前 Muse 助手');
   assert.match(row.accountInfo.note, /本地成功次数/);
   assert.equal(ctx.calls.length, 2);
 });
@@ -278,6 +282,7 @@ test('订阅直连不打开页面，按词元展示字段读取余额', async ()
   assert.equal(info.tier, '免费版');
   assert.equal(info.tokens, 1e9);
   assert.equal(info.quotas[0].remaining, 17);
+  assert.equal(info.quotas[0].unit, '%');
   assert.equal(info.refreshAt, 1900000000000);
   assert.match(info.note, /Tokens 剩余 10 亿/);
 });
@@ -410,4 +415,23 @@ test('昵称读取失败时返回 null 且不抛错', async () => {
   assert.equal(await spec.externalIdentity({ webEval: async () => null }, { profileId: 'id-empty' }), null);
   assert.equal(await spec.externalIdentity({}, { profileId: 'id-missing' }), null);
   assert.equal(await spec.externalIdentity({ webEval: async () => ({ name: '星尘' }) }, { profileId: 'id-reveal', reveal: true }), null);
+});
+
+test('视频超时优先读取 ctx.config.get', async t => {
+  const startedAt = 1000;
+  const clock = t.mock.method(Date, 'now', () => startedAt);
+  const threadUrl = 'https://muse.ai/thread/mock';
+  const ctx = {
+    config: { get: () => ({ pollTimeoutSec: 60 }) },
+    store: { read: () => ({ pollTimeoutSec: 600 }) },
+    webEval: async (_pid, url, _script, opts) => {
+      if (opts?.passive) return {};
+      if (opts?.reload) return { pending: true, threadUrl };
+      assert.equal(url, threadUrl);
+      return { generating: true };
+    },
+  };
+  const submitted = await spec.execute(ctx, { account, model: 'muse-video', body: { prompt: 'test' } });
+  clock.mock.mockImplementation(() => startedAt + 60_000);
+  assert.equal((await spec.execute(ctx, { account, task: true, remote: submitted.remote })).state, 'failed');
 });
