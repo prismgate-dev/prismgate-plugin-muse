@@ -1,6 +1,6 @@
 {
   "id": "muse",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "protocolVersion": 1,
   "name": "Muse",
   "family": "Muse",
@@ -12,6 +12,8 @@
   ],
   "accountDriver": "web",
   "adapter": "muse",
+  "mediaHosts": ["muse.ai", "*.muse.ai", "*.fbcdn.net", "*.cdninstagram.com"],
+  "identityMissingHint": "未识别当前 Muse 助手",
   "capabilities": [
     "image",
     "video",

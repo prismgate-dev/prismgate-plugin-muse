@@ -1,5 +1,9 @@
 # 更新日志
 
+## 1.3.1
+
+- 清单声明 `mediaHosts`（`muse.ai`、`*.muse.ai`、`*.fbcdn.net`、`*.cdninstagram.com`）与 `identityMissingHint: '未识别当前 Muse 助手'`。`index.mjs` 仅硬编码 `muse.ai`，图片和视频地址来自页面媒体元素，因此一并列入 Meta CDN 域名。
+
 ## 1.3.0
 
 - 账户信息返回 `identityMissingHint: '未识别当前 Muse 助手'`。当前清单校验尚未接受该新字段，因此先由运行时声明。
