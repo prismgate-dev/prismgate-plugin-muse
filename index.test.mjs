@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import plugin from './index.mjs';
 
 const spec = plugin({ webProvider: options => options });
@@ -80,4 +81,39 @@ test('发送前限流返回账号冷却，已提交轮询和内容拒绝不换�
   assert.equal(rejected.retryable, undefined);
   const poll = await spec.execute({ webEval: async () => ({ status: 429 }) }, { ...args, task: true, remote: 'https://muse.ai/thread/test' });
   assert.equal(poll.retryable, undefined);
+});
+
+test('清单声明的默认配置与执行行为一致', () => {
+  const manifest = JSON.parse(readFileSync(new URL('./prism-plugin.json', import.meta.url), 'utf8'));
+  assert.deepEqual(Object.fromEntries(manifest.configSchema.map(field => [field.key, field.default])), { pollTimeoutSec: 240 });
+});
+
+test('视频轮询跨调用累计时间，实时读取自定义超时', async t => {
+  const startedAt = 1000;
+  const clock = t.mock.method(Date, 'now', () => startedAt);
+  const threadUrl = 'https://muse.ai/thread/mock';
+  let settings;
+  let polls = 0;
+  const ctx = {
+    store: { read: key => { assert.equal(key, 'plugin-config/muse'); return settings; } },
+    webEval: async (_pid, url, _script, opts) => {
+      if (opts?.passive) return {};
+      if (opts?.reload) return { pending: true, threadUrl };
+      assert.equal(url, threadUrl);
+      polls++;
+      return { generating: true };
+    },
+  };
+  const submitted = await spec.execute(ctx, { account, model: 'muse-video', body: { prompt: 'test' } });
+  assert.equal(submitted.state, 'processing');
+  const poll = () => spec.execute(ctx, { account, task: true, remote: submitted.remote });
+  clock.mock.mockImplementation(() => startedAt + 239_000);
+  assert.equal((await poll()).state, 'processing');
+  clock.mock.mockImplementation(() => startedAt + 240_000);
+  assert.equal((await poll()).state, 'failed');
+  settings = { pollTimeoutSec: 600 };
+  assert.equal((await poll()).state, 'processing');
+  settings = { pollTimeoutSec: 60 };
+  assert.match((await poll()).body.error, /超时/);
+  assert.equal(polls, 2);
 });

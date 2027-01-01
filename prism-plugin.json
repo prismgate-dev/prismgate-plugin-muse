@@ -1,6 +1,6 @@
 {
   "id": "muse",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "protocolVersion": 1,
   "name": "Muse",
   "family": "Muse",
@@ -16,6 +16,18 @@
     "image",
     "video",
     "text"
+  ],
+  "configSchema": [
+    {
+      "key": "pollTimeoutSec",
+      "label": "视频轮询超时",
+      "description": "视频生成等待的最长秒数。",
+      "type": "number",
+      "default": 240,
+      "min": 60,
+      "max": 600,
+      "step": 30
+    }
   ],
   "entry": "index.mjs"
 }

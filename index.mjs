@@ -571,8 +571,33 @@ export default ({ webProvider }) =>
     async execute(ctx, { kind, model, body, account, profileId, task, remote }) {
       const pid = profileId || account.profileId;
       if (!pid) throw Error('缺少 Muse 网页会话，请先点击「网页登录」');
+      const cfg = ctx.store?.read?.('plugin-config/muse') || {};
+      const timeoutMs = (cfg.pollTimeoutSec ?? 240) * 1000;
       if (task && remote && /^https:\/\/muse\.ai\/thread\/[^/?#]+/i.test(String(remote))) {
-        const pollRes = checkedPage(await ctx.webEval(pid, String(remote), buildMusePollVideoScript()));
+        const threadUrl = new URL(remote);
+        const startedAt = Number(threadUrl.hash.match(/^#pg-started=(\d+)$/)?.[1]) || Date.now();
+        threadUrl.hash = '';
+        const pollId = `${threadUrl}#pg-started=${startedAt}`;
+        const remaining = timeoutMs - (Date.now() - startedAt);
+        const timeout = {
+          status: 200,
+          state: 'failed',
+          remote: pollId,
+          body: { status: 'failed', error: 'Muse 视频生成等待超时' },
+        };
+        if (remaining <= 0) return timeout;
+        let timer;
+        let reply;
+        try {
+          reply = await Promise.race([
+            ctx.webEval(pid, String(threadUrl), buildMusePollVideoScript()),
+            new Promise(resolve => { timer = setTimeout(() => resolve(timeout), remaining); }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+        if (reply === timeout || Date.now() - startedAt >= timeoutMs) return timeout;
+        const pollRes = checkedPage(reply);
         const videos = Array.isArray(pollRes?.videos) ? pollRes.videos : [];
         if (videos.length) {
           return {
@@ -586,7 +611,7 @@ export default ({ webProvider }) =>
           return {
             status: 200,
             state: 'processing',
-            remote: String(remote),
+            remote: pollId,
             body: { status: 'processing', images: [], videos: [] },
           };
         }
@@ -608,6 +633,7 @@ export default ({ webProvider }) =>
         ? body.images.filter((u) => typeof u === 'string' && /^data:image\//i.test(u)).slice(0, 10)
         : [];
       const evalScript = buildMuseEvalScript(prompt, expectMedia, expectVideo, refs);
+      const startedAt = Date.now();
       let res = checkedPage(await ctx.webEval(pid, NEW_THREAD_URL, evalScript, { reload: true }));
       if (res?.rateLimited || res?.status === 429) return museRateLimit();
       if (res?.deliveryFailed) {
@@ -623,7 +649,7 @@ export default ({ webProvider }) =>
           return {
             status: 200,
             state: 'processing',
-            remote: res.threadUrl,
+            remote: `${res.threadUrl.split('#')[0]}#pg-started=${startedAt}`,
             body: { status: 'processing', images: [], videos: [] },
           };
         }
