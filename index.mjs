@@ -236,6 +236,135 @@ async function subscriptionUsage(ctx, profileId) {
   return null;
 }
 
+const IDENTITY_TTL_MS = 60000;
+const identityReadings = new Map();
+
+function assistantLabel(name) {
+  const text = String(name ?? '').replace(/^助手\s*·\s*/, '').trim();
+  if (!text || text.length > 24) return null;
+  if (/[@<>\\\r\n\t]/.test(text) || /[A-Za-z0-9_-]{24,}/.test(text)) return null;
+  if (!/^[\p{L}\p{N} .·•_-]{1,24}$/u.test(text)) return null;
+  return '助手 · ' + text;
+}
+
+function normalizeIdentity(value) {
+  if (typeof value === 'string') return assistantLabel(value);
+  if (value && typeof value === 'object') return assistantLabel(value.name ?? value.identity?.name);
+  return null;
+}
+
+// 在已打开页面读取助手昵称。不依赖面板可见性，兼容 aria-hidden / inert。
+async function readMuseAssistantName(poll) {
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const valid = value => {
+    const text = String(value ?? '').trim();
+    return text && text.length <= 24 ? text : '';
+  };
+  const fromStore = () => {
+    try {
+      const state = globalThis.__hatch_store__?.getState?.();
+      return valid(state?.identity?.name);
+    } catch { return ''; }
+  };
+  const fromPanel = () => {
+    const panel = document.querySelector('[data-testid="hatch-status-panel-sliding-surface"]');
+    if (!panel) return '';
+    const firstLine = (panel.innerText || panel.textContent || '').split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
+    return valid(firstLine);
+  };
+  const fromLocalStorage = () => {
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i) || '';
+        if (!/^hatch-identity-cache(?:-v2)?:/.test(key)) continue;
+        let parsed;
+        try { parsed = JSON.parse(localStorage.getItem(key) || ''); } catch { continue; }
+        const name = valid(parsed?.name ?? parsed?.identity?.name ?? parsed?.assistantName);
+        if (name) return name;
+      }
+    } catch { /* 页面存储不可用时继续其他来源 */ }
+    return '';
+  };
+  const identityName = row => {
+    if (!row || typeof row !== 'object') return '';
+    if (row.path === 'IDENTITY.md' || row.hasCustomName != null || row.identity?.name)
+      return valid(row.identity?.name ?? row.name ?? row.value?.identity?.name ?? row.value?.name);
+    return valid(row.identity?.name ?? row.value?.identity?.name);
+  };
+  const fromIndexedDB = async () => {
+    if (!globalThis.indexedDB?.databases) return '';
+    let timer;
+    try {
+      const names = await Promise.race([
+        indexedDB.databases(),
+        new Promise(resolve => { timer = setTimeout(() => resolve([]), 200); }),
+      ]);
+      for (const info of (names || []).slice(0, 6)) {
+        if (!info?.name || !/hatch|identity|muse/i.test(info.name)) continue;
+        const found = await Promise.race([
+          new Promise(resolve => {
+            let db;
+            const done = value => { try { db?.close(); } catch {} resolve(valid(value)); };
+            const open = indexedDB.open(info.name);
+            open.onerror = () => done('');
+            open.onblocked = () => done('');
+            open.onsuccess = () => {
+              db = open.result;
+              const stores = [...(db.objectStoreNames || [])].slice(0, 8);
+              if (!stores.length) return done('');
+              let pending = stores.length;
+              let hit = '';
+              for (const storeName of stores) {
+                try {
+                  const req = db.transaction(storeName, 'readonly').objectStore(storeName).getAll();
+                  req.onerror = () => { if (--pending === 0) done(hit); };
+                  req.onsuccess = () => {
+                    for (const row of req.result || []) {
+                      const name = identityName(row);
+                      if (name) hit = name;
+                    }
+                    if (--pending === 0) done(hit);
+                  };
+                } catch { if (--pending === 0) done(hit); }
+              }
+            };
+          }),
+          sleep(200).then(() => ''),
+        ]);
+        if (found) return found;
+      }
+    } catch { /* IndexedDB 不可用时忽略 */ }
+    finally { clearTimeout(timer); }
+    return '';
+  };
+  const readOnce = async () => fromStore() || fromLocalStorage() || fromPanel() || await fromIndexedDB();
+  const rounds = poll ? 10 : 0;
+  for (let i = 0; ; i++) {
+    const name = await readOnce();
+    if (name) return { name };
+    if (i >= rounds) return null;
+    await sleep(150);
+  }
+}
+
+async function evalAssistantName(ctx, profileId, { passive = false, poll = false } = {}) {
+  if (!profileId || !ctx.webEval) return null;
+  const script = '(' + readMuseAssistantName.toString() + ')(' + Boolean(poll) + ')';
+  try {
+    return normalizeIdentity(await ctx.webEval(profileId, WEB_URL, script, passive ? { passive: true } : {}));
+  } catch {
+    return null;
+  }
+}
+
+async function readAssistantIdentity(ctx, profileId) {
+  const passive = await evalAssistantName(ctx, profileId, { passive: true, poll: true });
+  if (passive) return passive;
+  const task = pageQueue.then(() => evalAssistantName(ctx, profileId, { passive: false, poll: true }));
+  pageQueue = task.then(() => {}, () => {});
+  return task;
+}
+
 // 被动探测也可能创建隐藏页，两个阶段共用同一个进程内队列。
 let pageQueue = Promise.resolve();
 async function collect(ctx, profileId, passiveOnly = false) {
@@ -692,12 +821,38 @@ export default ({ webProvider }) => {
       }
       if (reveal) return null;
       // 未打开设置弹窗时读取 Muse 当前 AI 助手昵称，明确标注“助手 · ”避免与用户邮箱混淆。
+      try {
+        const stored = globalThis.__hatch_store__?.getState?.()?.identity?.name;
+        if (stored && String(stored).trim() && String(stored).trim().length <= 24) return '助手 · ' + String(stored).trim();
+      } catch { /* store 尚未就绪时继续读面板 */ }
       const panel = document.querySelector('[data-testid="hatch-status-panel-sliding-surface"]');
-      if (panel && panel.getClientRects().length) {
-        const firstLine = (panel.innerText || '').split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
+      if (panel) {
+        const firstLine = (panel.innerText || panel.textContent || '').split(/\r?\n/).map(s => s.trim()).find(Boolean) || '';
         if (firstLine && firstLine.length <= 24) return '助手 · ' + firstLine;
       }
       return null;
+    },
+    async externalIdentity(ctx, { profileId, refresh, reveal } = {}) {
+      if (!profileId || reveal) return null;
+      const now = Date.now();
+      for (const [id, entry] of identityReadings) {
+        if (!entry.pending && entry.until <= now) identityReadings.delete(id);
+      }
+      let reading = identityReadings.get(profileId);
+      if (!refresh && reading?.value && reading.until > now) return reading.value;
+      if (reading?.pending) return reading.pending;
+      const pending = readAssistantIdentity(ctx, profileId).then(value => {
+        if (identityReadings.get(profileId)?.pending === pending) {
+          if (value) identityReadings.set(profileId, { value, until: Date.now() + IDENTITY_TTL_MS });
+          else identityReadings.delete(profileId);
+        }
+        return value;
+      }).catch(() => {
+        if (identityReadings.get(profileId)?.pending === pending) identityReadings.delete(profileId);
+        return null;
+      });
+      identityReadings.set(profileId, { pending, until: Infinity });
+      return pending;
     },
     async readAccountInfo(ctx, { profileId }) {
       const now = Date.now();
@@ -888,13 +1043,19 @@ export default ({ webProvider }) => {
 
   const sync = provider.syncWebAccount;
   if (sync) provider.syncWebAccount = async function(ctx, args = {}) {
-    if (args.interactive) readings.delete(args.profileId);
+    if (args.interactive) {
+      readings.delete(args.profileId);
+      identityReadings.delete(args.profileId);
+    }
     return sync.call(this, ctx, { ...args, refreshInfo: true });
   };
   const accounts = provider.accounts;
   if (accounts) provider.accounts = async function(ctx, op, args = {}) {
     const rows = await accounts.call(this, ctx, op, args);
-    if (op === 'removeAccount' || (op === 'sync' && args.failure)) readings.delete(args.profileId);
+    if (op === 'removeAccount' || (op === 'sync' && args.failure)) {
+      readings.delete(args.profileId);
+      identityReadings.delete(args.profileId);
+    }
     if (op !== 'accounts' || !args.includeBenefits) return rows;
     await Promise.all(rows.map(async row => {
       const reading = readings.get(row.profileId);

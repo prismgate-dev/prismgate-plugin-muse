@@ -340,3 +340,74 @@ test('已用和剩余分别紧凑显示，数值保持原精度', async () => {
   assert.match(info.note, /Tokens 剩余 1,500；Tokens 已用 2.5 万/);
   assert.equal(info.spent, 25000);
 });
+
+function identityPage({ delay = 0, name = '星尘' } = {}) {
+  let ticks = 0;
+  return {
+    ticks: () => ticks,
+    async webEval(_pid, url, script) {
+      assert.equal(url, 'https://muse.ai/');
+      const page = {
+        document: {
+          querySelector: selector => ticks >= delay && String(selector).includes('hatch-status-panel-sliding-surface')
+            ? { innerText: name, textContent: name, getClientRects: () => [] } : null,
+        },
+        localStorage: { length: 0, key: () => null, getItem: () => null },
+        indexedDB: null,
+        Date,
+        setTimeout(fn, ms) { assert.equal(ms, 150); ticks++; fn(); },
+        __hatch_store__: { getState: () => ({ identity: { name: ticks >= delay ? name : '' } }) },
+      };
+      page.globalThis = page;
+      return runInNewContext(script, page);
+    },
+  };
+}
+
+test('昵称异步短轮询命中隐藏面板和页面 store', async () => {
+  const ctx = identityPage({ delay: 2, name: '星尘' });
+  assert.equal(await spec.externalIdentity(ctx, { profileId: 'poll-hit', refresh: true }), '助手 · 星尘');
+  assert.ok(ctx.ticks() >= 2);
+});
+
+test('同一账号 60 秒内复用昵称缓存，刷新后重读', async t => {
+  let now = 1800000000000, calls = 0;
+  t.mock.method(Date, 'now', () => now);
+  const ctx = { webEval: async () => { calls++; return { name: '北辰' }; } };
+  const read = (refresh = false) => spec.externalIdentity(ctx, { profileId: 'cache-id', refresh });
+  assert.equal(await read(), '助手 · 北辰');
+  now += 59999;
+  assert.equal(await read(), '助手 · 北辰');
+  assert.equal(calls, 1);
+  now++;
+  assert.equal(await read(), '助手 · 北辰');
+  assert.equal(calls, 2);
+  assert.equal(await read(true), '助手 · 北辰');
+  assert.equal(calls, 3);
+});
+
+test('多账号昵称按 profileId 隔离且并发合并', async () => {
+  const seen = [];
+  const ctx = { webEval: async pid => {
+    seen.push(pid);
+    await new Promise(resolve => setImmediate(resolve));
+    return { name: pid === 'acct-a' ? '甲助' : '乙助' };
+  } };
+  const [a1, a2, b] = await Promise.all([
+    spec.externalIdentity(ctx, { profileId: 'acct-a', refresh: true }),
+    spec.externalIdentity(ctx, { profileId: 'acct-a', refresh: true }),
+    spec.externalIdentity(ctx, { profileId: 'acct-b', refresh: true }),
+  ]);
+  assert.equal(a1, '助手 · 甲助');
+  assert.equal(a2, '助手 · 甲助');
+  assert.equal(b, '助手 · 乙助');
+  assert.equal(seen.filter(id => id === 'acct-a').length, 1);
+  assert.equal(seen.filter(id => id === 'acct-b').length, 1);
+});
+
+test('昵称读取失败时返回 null 且不抛错', async () => {
+  assert.equal(await spec.externalIdentity({ webEval: async () => { throw Error('offline'); } }, { profileId: 'id-fail' }), null);
+  assert.equal(await spec.externalIdentity({ webEval: async () => null }, { profileId: 'id-empty' }), null);
+  assert.equal(await spec.externalIdentity({}, { profileId: 'id-missing' }), null);
+  assert.equal(await spec.externalIdentity({ webEval: async () => ({ name: '星尘' }) }, { profileId: 'id-reveal', reveal: true }), null);
+});
