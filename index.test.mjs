@@ -70,3 +70,14 @@ test('残留 Cookie 不能覆盖失效、验证或未确认的会话', async () 
   const models = await spec.discoverModels(ctx, stale);
   assert.ok(models.every(m => m.source === 'capability'));
 });
+test('发送前限流返回账号冷却，已提交轮询和内容拒绝不换号', async () => {
+  const args = { kind: 'image', model: 'muse-image', account, body: { prompt: 'test' } };
+  for (const value of [{ rateLimited: true }, { status: 429 }]) {
+    const result = await spec.execute({ webEval: async (_, __, ___, options) => options?.passive ? null : value }, args);
+    assert.deepEqual(result, { status: 429, retryable: true, cooldownScope: 'account', retryAfterMs: 300000, body: { code: 'RATE_LIMITED', retryable: true, error: 'Muse 当前账号频率或周额度受限，将自动切换其他可用账号' } });
+  }
+  const rejected = await spec.execute({ webEval: async (_, __, ___, options) => options?.passive ? null : ({ text: '内容不允许', images: [] }) }, args);
+  assert.equal(rejected.retryable, undefined);
+  const poll = await spec.execute({ webEval: async () => ({ status: 429 }) }, { ...args, task: true, remote: 'https://muse.ai/thread/test' });
+  assert.equal(poll.retryable, undefined);
+});

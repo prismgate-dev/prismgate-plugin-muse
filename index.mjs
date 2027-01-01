@@ -39,6 +39,11 @@ async function waitForMuseSession(session) {
   return session();
 }
 
+function museRateLimit() {
+  return { status: 429, retryable: true, cooldownScope: 'account', retryAfterMs: 300000,
+    body: { code: 'RATE_LIMITED', retryable: true, error: 'Muse 当前账号频率或周额度受限，将自动切换其他可用账号' } };
+}
+
 function checkedPage(value) {
   if (value?.markSessionFailure === 'verification') failSession('verification', '请在 Muse 网页完成验证');
   if (value?.markSessionFailure === 'expired') failSession('expired', 'Muse 登录已失效，请重新登录');
@@ -296,10 +301,14 @@ function buildMuseEvalScript(prompt, expectMedia, expectVideo = false, refDataUr
     const isBtnDisabled = (b) =>
       Boolean(b.disabled || b.matches(':disabled') || b.getAttribute('aria-disabled') === 'true' || b.closest('[inert]'));
 
+    // 仅在发送前识别网页明确展示的账号限制，避免重复提交已受理任务。
+    const limitNotice = () => [...document.querySelectorAll('[role="alert"], [role="status"]')]
+      .filter(visible).map(el => el.innerText || '').find(text => /(?:weekly|week).{0,35}(?:limit|quota|exhausted)|(?:rate limit|too many requests)|周.{0,12}(?:额度|限额).{0,12}(?:用尽|达到|不足)|频率.{0,10}(?:限制|过高)/i.test(text));
     let input = null;
     for (let i = 0; i < 30; i++) {
       const state = session();
       if (state.markSessionFailure) return state;
+      if (limitNotice()) return { rateLimited: true };
       input = findInput();
       if (input) break;
       await sleep(500);
@@ -589,6 +598,8 @@ export default ({ webProvider }) =>
           body: { status: 'failed', error: 'Muse 视频生成未返回媒体' + detail },
         };
       }
+      const usage = await this.readAccountInfo(ctx, { profileId: pid });
+      if (usage?.quotas?.some(q => q.label === '周额度百分比' && q.remaining === 0)) return museRateLimit();
       const prompt = String(body?.prompt || body?.messages?.at?.(-1)?.content || '').trim();
       if (!prompt) return { status: 400, body: { error: '请提供提示词' } };
       const expectVideo = kind === 'video' || model.includes('video');
@@ -598,9 +609,11 @@ export default ({ webProvider }) =>
         : [];
       const evalScript = buildMuseEvalScript(prompt, expectMedia, expectVideo, refs);
       let res = checkedPage(await ctx.webEval(pid, NEW_THREAD_URL, evalScript, { reload: true }));
+      if (res?.rateLimited || res?.status === 429) return museRateLimit();
       if (res?.deliveryFailed) {
         res = checkedPage(await ctx.webEval(pid, NEW_THREAD_URL, evalScript, { reload: true }));
       }
+      if (res?.rateLimited || res?.status === 429) return museRateLimit();
       if (res?.deliveryFailed) {
         return { status: 502, body: { error: 'Muse 消息未成功送达后端（仍在发送中），请检查网络或代理后重试' } };
       }
