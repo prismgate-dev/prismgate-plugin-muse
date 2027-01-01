@@ -143,7 +143,7 @@ test('关闭登录页后直开设置，等待延迟渲染并读取周额度、�
   const ctx = fixture('Usage\nPro plan\n32.5% used\nResets in 3d 4h\nAdditional tokens: 1,500\nLanguage\nprivate@example.org', { delay: 25 });
   const info = await spec.readAccountInfo(ctx, account);
   assert.deepEqual(ctx.calls, [['test', 'https://muse.ai/', { passive: true }],
-    ['test', 'https://muse.ai/?settings_tab=general', undefined]]);
+    ['test', 'https://muse.ai/?settings_tab=general', { reload: true }]]);
   assert.equal(ctx.ticks(), 25);
   assert.equal(info.tier, 'Pro plan');
   assert.equal(info.tokens, 1500);

@@ -200,7 +200,7 @@ async function collect(ctx, profileId, passiveOnly = false) {
   const probe = async active => {
     const script = '(' + readMuseUsage.toString() + ')(' + active + ',' + museSession.toString() + ')';
     try {
-      return checkedPage(await (active ? ctx.webEval(profileId, SETTINGS_URL, script)
+      return checkedPage(await (active ? ctx.webEval(profileId, SETTINGS_URL, script, { reload: true })
         : ctx.webEval(profileId, WEB_URL, script, { passive: true })));
     } catch (error) {
       if (error?.markSessionFailure) throw error;
